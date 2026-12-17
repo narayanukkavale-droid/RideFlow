@@ -1,0 +1,154 @@
+x-backend-env: &backend-env
+  DATABASE_URL: postgresql+psycopg2://rideflow:rideflow123@postgres:5432/rideflow
+  KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+
+services:
+  kafka:
+    image: apache/kafka:3.9.0
+    container_name: rideflow-kafka
+    ports:
+      - "9094:9094"
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093,EXTERNAL://:9094
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,EXTERNAL://localhost:9094
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,EXTERNAL:PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      CLUSTER_ID: 4L6g3nShT-eMCtK--X86sw
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 >/dev/null 2>&1"]
+      interval: 5s
+      timeout: 10s
+      retries: 20
+
+  postgres:
+    image: postgres:16
+    container_name: rideflow-postgres
+    environment:
+      POSTGRES_DB: rideflow
+      POSTGRES_USER: rideflow
+      POSTGRES_PASSWORD: rideflow123
+    ports:
+      - "5433:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U rideflow -d rideflow"]
+      interval: 3s
+      timeout: 5s
+      retries: 20
+
+  api:
+    build: ./backend
+    container_name: rideflow-api
+    ports:
+      - "8000:8000"
+    environment: *backend-env
+    depends_on:
+      postgres: {condition: service_healthy}
+      kafka: {condition: service_healthy}
+
+  # Fast default stream processor (use `--profile flink` for Apache Flink instead)
+  stream-processor:
+    build: ./backend
+    container_name: rideflow-stream-processor
+    command: python -u -m app.stream_processor
+    environment: *backend-env
+    restart: on-failure
+    depends_on:
+      kafka: {condition: service_healthy}
+
+  # ---------------- APACHE FLINK (optional: docker compose --profile flink up --build) ----------------
+  flink-jobmanager:
+    build: ./flink
+    profiles: ["flink"]
+    container_name: rideflow-flink-jobmanager
+    command: jobmanager
+    ports:
+      - "8081:8081"
+    environment:
+      FLINK_PROPERTIES: |
+        jobmanager.rpc.address: flink-jobmanager
+        parallelism.default: 1
+    depends_on:
+      kafka: {condition: service_healthy}
+
+  flink-taskmanager:
+    build: ./flink
+    profiles: ["flink"]
+    container_name: rideflow-flink-taskmanager
+    command: taskmanager
+    environment:
+      FLINK_PROPERTIES: |
+        jobmanager.rpc.address: flink-jobmanager
+        taskmanager.numberOfTaskSlots: 2
+    depends_on:
+      - flink-jobmanager
+
+  # Submits the streaming job to the Flink cluster, then exits
+  flink-job:
+    build: ./flink
+    profiles: ["flink"]
+    container_name: rideflow-flink-job
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        until curl -sf http://flink-jobmanager:8081/overview >/dev/null; do echo "Waiting for Flink JobManager..."; sleep 3; done
+        sleep 5
+        /opt/flink/bin/flink run -m flink-jobmanager:8081 -d -py /opt/flink/jobs/ride_analytics.py
+    restart: on-failure
+    depends_on:
+      - flink-jobmanager
+      - flink-taskmanager
+
+  analytics-consumer:
+    build: ./backend
+    container_name: rideflow-analytics-consumer
+    command: python -u -m app.analytics_consumer
+    environment: *backend-env
+    restart: on-failure
+    depends_on:
+      postgres: {condition: service_healthy}
+      kafka: {condition: service_healthy}
+
+  driver-simulator:
+    build: ./simulator
+    container_name: rideflow-driver-simulator
+    command: python -u driver_simulator.py
+    environment:
+      API_URL: http://api:8000
+    restart: on-failure
+    depends_on:
+      - api
+
+  passenger-simulator:
+    build: ./simulator
+    container_name: rideflow-passenger-simulator
+    command: python -u passenger_simulator.py
+    environment:
+      API_URL: http://api:8000
+    restart: on-failure
+    depends_on:
+      - driver-simulator
+
+  dashboard:
+    build: ./dashboard
+    container_name: rideflow-dashboard
+    ports:
+      - "8501:8501"
+    environment:
+      API_URL: http://api:8000
+    depends_on:
+      - api
+
+volumes:
+  postgres_data:

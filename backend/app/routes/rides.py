@@ -1,0 +1,117 @@
+from typing import List
+
+from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy.orm import Session
+ 
+from ..database import get_db
+from ..models import Ride
+from ..schemas import RideCreate, RideOut, RideStatusUpdate
+ 
+from ..services.ride_service import (
+    create_ride,
+    update_ride_status
+)
+ 
+ 
+router = APIRouter(
+    prefix="/rides",
+    tags=["Rides"]
+)
+ 
+ 
+# Book a new ride
+@router.post("/book")
+def book_ride(
+    ride_data: RideCreate,
+    db: Session = Depends(get_db)
+):
+ 
+    ride = create_ride(
+        db,
+        ride_data
+    )
+ 
+    return {
+        "message": "Ride booking request processed",
+        "ride_id": ride.ride_id,
+        "passenger": ride.passenger_name,
+        "driver": ride.driver_name,
+        "status": ride.status
+    }
+ 
+ 
+# Get all rides
+@router.get("/", response_model=List[RideOut])
+def get_all_rides(
+    db: Session = Depends(get_db)
+):
+ 
+    rides = (
+        db.query(Ride)
+        .order_by(Ride.id.desc())
+        .all()
+    )
+ 
+    return rides
+ 
+ 
+# Get ride by ID
+@router.get("/{ride_id}", response_model=RideOut)
+def get_ride(
+    ride_id: str,
+    db: Session = Depends(get_db)
+):
+ 
+    ride = (
+        db.query(Ride)
+        .filter(Ride.ride_id == ride_id)
+        .first()
+    )
+ 
+    if not ride:
+        raise HTTPException(
+            status_code=404,
+            detail="Ride not found"
+        )
+ 
+    return ride
+ 
+ 
+# Update ride status
+@router.patch("/{ride_id}/status")
+def change_ride_status(
+    ride_id: str,
+    status_data: RideStatusUpdate,
+    db: Session = Depends(get_db)
+):
+ 
+    allowed_statuses = [
+        "ASSIGNED",
+        "STARTED",
+        "COMPLETED",
+        "CANCELLED"
+    ]
+ 
+    if status_data.status not in allowed_statuses:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid ride status"
+        )
+ 
+    ride = update_ride_status(
+        db,
+        ride_id,
+        status_data.status
+    )
+ 
+    if not ride:
+        raise HTTPException(
+            status_code=404,
+            detail="Ride not found"
+        )
+ 
+    return {
+        "message": "Ride status updated successfully",
+        "ride_id": ride.ride_id,
+        "status": ride.status
+    }
